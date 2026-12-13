@@ -1,0 +1,372 @@
+<!--
+  EXAM MONITOR (student side). Always on: starts when the page loads.
+  Set this BEFORE the block:
+    <script>window.EXAM_MONITOR_CONFIG = { examId: "math-101", studentId: "stu_42" };</script>
+
+  SUPABASE CREDENTIALS live in their own section just below this comment. To add a new
+  project, add one line to that list (run supabase-setup.sql in the new project first, and add
+  it to the teacher dashboard under Connections too). If the first project stops working,
+  the monitor switches to the next one in the list by itself.
+-->
+
+<!-- =====================================================================
+     SUPABASE CREDENTIALS  (the only section you need to edit)
+     Each line is one Supabase project. The monitor uses them in order and moves to the next
+     one automatically when a project stops working (key revoked, project paused, outage).
+     To add a project: copy a line, paste your new URL and publishable key, keep the comma.
+     ===================================================================== -->
+<script>
+window.EXAM_MONITOR_CREDENTIALS = [
+  { name: "Main",     url: "https://tuwjlycfugxtkbykvzwf.supabase.co", key: "sb_publishable_Bkj7RSGs3XGnI3kR3ajq6w_PAc_3tO9" },
+  // { name: "Backup 1", url: "https://YOUR-NEW-PROJECT.supabase.co",     key: "sb_publishable_YOUR_NEW_KEY" },
+  // { name: "Backup 2", url: "https://ANOTHER-PROJECT.supabase.co",      key: "sb_publishable_ANOTHER_KEY" },
+];
+// When this file is opened on its own, monitoring starts by itself for this exam.
+// It must match the Exam ID loaded on the dashboard.
+window.EXAM_MONITOR_DEFAULTS = { examId: "math-101" };
+</script>
+<!-- ===================== end of credentials section ===================== -->
+
+<style>
+  #em-notice { background:#1d2330; color:#fff; padding:10px 16px; font:14px/1.4 system-ui,sans-serif;
+    position:sticky; top:0; z-index:2147483000; }
+  #em-toast { display:none; position:fixed; left:50%; top:56px; transform:translateX(-50%);
+    max-width:90vw; background:#b4231f; color:#fff; padding:12px 18px; border-radius:8px;
+    font:15px/1.4 system-ui,sans-serif; z-index:2147483001; }
+  .em-setup { max-width:620px; margin:0 auto; padding:22px 16px 48px; font:15px/1.5 system-ui,sans-serif; color:#14232b; }
+  .em-setup summary { cursor:pointer; font-weight:700; font-size:16px; color:#5a6a72; }
+  .em-setup h2 { font-size:22px; margin:0 0 6px; }
+  .em-setup h3 { font-size:16px; margin:26px 0 8px; }
+  .em-setup .em-hint { color:#5a6a72; font-size:14px; margin:0 0 14px; }
+  .em-setup .em-srv { display:flex; align-items:center; gap:10px; padding:11px 0; border-top:1px solid #d9e1e0; }
+  .em-setup .em-srv:last-of-type { border-bottom:1px solid #d9e1e0; }
+  .em-setup .em-srv div { flex:1; min-width:0; }
+  .em-setup .em-srv b { display:block; overflow:hidden; text-overflow:ellipsis; }
+  .em-setup .em-srv small { color:#5a6a72; }
+  .em-setup .em-dot { width:10px; height:10px; border-radius:50%; background:#9aa7ad; flex:none; }
+  .em-setup .em-dot.ok { background:#1b7f55; } .em-setup .em-dot.bad { background:#c0391b; }
+  .em-setup input, .em-setup textarea { width:100%; font:inherit; padding:10px 12px; margin-bottom:8px; border:1px solid #c5cfd0; border-radius:8px; background:#fff; color:#14232b; box-sizing:border-box; }
+  .em-setup textarea { font:13px/1.45 ui-monospace,Menlo,monospace; }
+  .em-setup button { font:inherit; font-weight:600; padding:9px 16px; border-radius:8px; border:1px solid #c5cfd0; background:#fff; color:#14232b; cursor:pointer; }
+  .em-setup button.em-main { background:#0e7c86; border-color:transparent; color:#fff; }
+  .em-setup button:focus-visible, .em-setup input:focus-visible { outline:2px solid #0e7c86; outline-offset:2px; }
+  .em-setup #em-msg { min-height:1.4em; margin:2px 0 10px; font-size:14px; color:#1b7f55; }
+  .em-setup #em-msg.err { color:#c0391b; }
+  #em-lock { display:none; position:fixed; inset:0; background:rgba(15,18,26,.96); color:#fff;
+    z-index:2147483002; align-items:center; justify-content:center; text-align:center;
+    padding:24px; font:18px/1.5 system-ui,sans-serif; }
+</style>
+
+<div id="em-notice">This exam is monitored. What you type, paste actions and tab switches on this page are recorded and shared with your teacher.</div>
+<div id="em-toast" role="alert"></div>
+<div id="em-lock"><div><strong>Your exam is paused by your teacher.</strong><br><span id="em-lock-msg">Please wait for instructions.</span></div></div>
+
+<script>
+const ExamMonitor = (() => {
+  const cfg = {
+    supabaseUrl: "", supabaseKey: "", backups: [],   // optional overrides; normally use the credentials section above
+    examId: "EXAM_ID",
+    studentId: "STUDENT_ID",
+    flushMs: 4000,
+    controlMs: 3000,
+    snapshotMs: 1500,      // answer text is saved this long after the student stops typing
+  };
+  let queue = [], seq = 0;
+  const seen = new Set(), lastText = new Map(), timers = new Map();
+
+  /* ---- connections: main project first, then backups. A failing one is skipped automatically. ---- */
+  const deviceCreds = () => { try { return JSON.parse(localStorage.getItem("exam_monitor_extra_connections") || "[]"); } catch (_) { return []; } };
+  const servers = () => [{ url: cfg.supabaseUrl, key: cfg.supabaseKey }, ...(window.EXAM_MONITOR_CREDENTIALS || []), ...(cfg.backups || []), ...deviceCreds()]
+    .filter((s) => s && /^https:\/\/[^\s/]+\/?$/i.test(s.url || "") && s.key)
+    .map((s) => ({ url: s.url.replace(/\/+$/, ""), key: s.key }));
+  let active = 0;
+  const current = () => { const l = servers(); return l[active % l.length]; };
+  const failover = (sv) => { if (current().url === sv.url) active++; };   // only the project in use counts, so two requests failing together switch once
+  // These answers mean "this project can't serve us" (bad key, gone, paused, down), so try the next one
+  const switchOn = (status) => status === 401 || status === 403 || status === 404 || status >= 500;
+  const headers = (sv) => ({ apikey: sv.key, "Content-Type": "application/json" });
+
+  function push(type, data = {}, flagged = false) {
+    queue.push({ exam_id: cfg.examId, student_id: cfg.studentId, seq: ++seq, t: Date.now(), type, flagged, data });
+  }
+
+  function flush() {
+    if (!queue.length) return;
+    const batch = queue; queue = [];
+    const sv = current();
+    fetch(sv.url + "/rest/v1/exam_events", {
+      method: "POST", keepalive: true,
+      headers: { ...headers(sv), Prefer: "return=minimal" },
+      body: JSON.stringify(batch),
+    }).then((r) => { if (!r.ok) { queue = batch.concat(queue); if (switchOn(r.status)) failover(sv); } })
+      .catch(() => { queue = batch.concat(queue); failover(sv); });
+  }
+
+  /* ---- which elements count as answer fields (never passwords) ---- */
+  const TEXT_TYPES = ["text", "search", "email", "url", "tel", "number", ""];
+  const isField = (el) => !!el && el.tagName && !(el.closest && el.closest(".em-setup")) && (
+    el.tagName === "TEXTAREA" || el.isContentEditable ||
+    (el.tagName === "INPUT" && TEXT_TYPES.includes(el.type || "")));
+  const fieldName = (el) => el.id || el.name || el.tagName.toLowerCase();
+
+  /* The question shown to the teacher. Best: add data-question="..." to the field.
+     Otherwise it falls back to the label, aria-label, fieldset legend, or the text just above the field. */
+  const clean = (t) => (t || "").replace(/\s+/g, " ").trim().slice(0, 300);
+  function questionOf(el) {
+    let q = el.dataset?.question || el.labels?.[0]?.innerText || el.getAttribute("aria-label") ||
+      el.closest("fieldset")?.querySelector("legend")?.innerText ||
+      el.closest("[data-question]")?.dataset.question;
+    if (!q) {
+      let n = el;
+      while (n && n !== document.body && !q) {
+        let p = n.previousElementSibling;
+        while (p && !q) {
+          const skip = p.matches("input,textarea,button,select,script,style") || (p.id || "").startsWith("em-");
+          q = skip ? "" : clean(p.innerText);
+          p = q ? null : p.previousElementSibling;
+        }
+        n = n.parentElement;
+      }
+    }
+    return clean(q) || el.placeholder || fieldName(el);
+  }
+
+  function snap(el) {
+    if (!isField(el)) return;
+    const text = (el.value !== undefined ? el.value : el.innerText || "").slice(0, 15000);
+    const f = fieldName(el);
+    if (lastText.get(f) === text) return;
+    lastText.set(f, text);
+    push("answer", { field: f, question: questionOf(el), text });
+  }
+
+  const risky = (e) => {
+    const k = e.key.toLowerCase(), mod = e.ctrlKey || e.metaKey;
+    return (mod && ["c","v","x","p","f","u","s"].includes(k)) ||
+           (mod && e.shiftKey && ["i","j","c"].includes(k)) ||
+           ["f12","printscreen","meta","os"].includes(k);
+  };
+
+  /* ---- teacher commands ---- */
+  function apply(c, sv) {
+    const key = sv.url + "|" + c.id;          // ids can repeat across projects
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (c.action === "warn" && c.age_s < 30) {
+      const t = document.getElementById("em-toast");
+      t.textContent = c.message || "Your teacher sent you a warning.";
+      t.style.display = "block";
+      setTimeout(() => (t.style.display = "none"), 8000);
+    } else if (c.action === "lock") {
+      document.getElementById("em-lock-msg").textContent = c.message || "Please wait for instructions.";
+      document.getElementById("em-lock").style.display = "flex";
+    } else if (c.action === "unlock") {
+      document.getElementById("em-lock").style.display = "none";
+    }
+    if (c.age_s < 30) push("command_received", { action: c.action });
+  }
+
+  async function pollControl() {
+    const sv = current();
+    try {
+      const r = await fetch(sv.url + "/rest/v1/rpc/get_commands", {
+        method: "POST", headers: headers(sv),
+        body: JSON.stringify({ p_exam: cfg.examId, p_student: cfg.studentId }),
+      });
+      if (r.ok) (await r.json()).forEach((c) => apply(c, sv));
+      else if (switchOn(r.status)) failover(sv);
+    } catch (_) { failover(sv); }
+  }
+
+  function start(options = {}) {
+    Object.assign(cfg, options);
+
+    // What the student wrote: saved as text a moment after they pause
+    document.addEventListener("input", (e) => {
+      const el = e.target;
+      if (!isField(el)) return;
+      const f = fieldName(el);
+      clearTimeout(timers.get(f));
+      timers.set(f, setTimeout(() => snap(el), cfg.snapshotMs));
+    }, true);
+    document.addEventListener("focusout", (e) => snap(e.target), true);
+
+    // Only suspicious keys are logged individually
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Unidentified" || e.target?.type === "password" || !risky(e)) return;
+      push("keydown", { key: e.key, ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, meta: e.metaKey }, true);
+    }, true);
+
+    // Large inserts that are not normal typing (drag-drop, dictation, autofill)
+    document.addEventListener("beforeinput", (e) => {
+      if (e.target?.type === "password") return;
+      const t = e.inputType || "", d = e.data ?? e.dataTransfer?.getData("text") ?? "";
+      if (t === "insertFromDrop" || t === "insertFromYank" ||
+          (d.length > 1 && !["insertCompositionText", "insertReplacementText", "insertFromPaste"].includes(t))) {
+        push("input", { inputType: t, chars: d.length, text: d.slice(0, 1000) }, true);
+      }
+    }, true);
+
+    ["copy", "cut", "paste"].forEach((n) => document.addEventListener(n, (e) => {
+      if (e.target?.type === "password") return;
+      const text = n === "paste" ? (e.clipboardData?.getData("text") || "") : "";
+      push(n, { chars: text.length, text: text.slice(0, 1000) }, true);
+    }, true));
+
+    document.addEventListener("contextmenu", () => push("rightclick", {}, true));
+    document.addEventListener("visibilitychange", () =>
+      push(document.hidden ? "tab_hidden" : "tab_visible", {}, document.hidden));
+    window.addEventListener("blur", () => push("window_blur", {}, true));
+    window.addEventListener("focus", () => push("window_focus"));
+    document.addEventListener("fullscreenchange", () =>
+      push(document.fullscreenElement ? "fullscreen_on" : "fullscreen_off", {}, !document.fullscreenElement));
+    window.addEventListener("pagehide", () => {
+      document.querySelectorAll("textarea, input, [contenteditable]").forEach(snap);
+      push("page_unload"); flush();
+    });
+
+    push("session_start", { w: innerWidth, h: innerHeight });
+    setInterval(flush, cfg.flushMs);
+    setInterval(pollControl, cfg.controlMs);
+    flush(); pollControl();
+  }
+
+  return { start, flush, configure: (o) => Object.assign(cfg, o), requestFullscreen: () => document.documentElement.requestFullscreen?.() };
+})();
+
+/* ---------- Setup screen: shown when this file is opened on its own (not inside an exam page) ---------- */
+(() => {
+  const KEY = "exam_monitor_extra_connections";
+  const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const clean = (u) => String(u || "").trim().replace(/\/+$/, "");
+  const valid = (c) => !!c && /^https:\/\/[^\s/]+$/i.test(clean(c.url)) && !!String(c.key || "").trim();
+  const host = (c) => { try { return new URL(c.url).host.replace(".supabase.co", ""); } catch (_) { return c.url; } };
+  let device = [], canSave = true;
+  try { device = JSON.parse(localStorage.getItem(KEY) || "[]").filter(valid); } catch (_) { canSave = false; }
+  const fromFile = () => (window.EXAM_MONITOR_CREDENTIALS || []).filter(valid);
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(device)); } catch (_) { canSave = false; } };
+  const status = new Map();
+
+  async function test(c) {
+    try {
+      const r = await fetch(clean(c.url) + "/rest/v1/exam_events?select=id&limit=1", { headers: { apikey: String(c.key).trim() } });
+      if (r.ok) return "";
+      if (r.status === 401 || r.status === 403) return "The key was rejected, or it can't use the exam tables.";
+      if (r.status === 404) return "No exam tables here yet. Run supabase-setup.sql in this project.";
+      return "The server answered with error " + r.status + ".";
+    } catch (_) { return "Can't reach this URL."; }
+  }
+
+  function show() {
+    // 1) Always-on monitoring: starts immediately, no button
+    const q = new URLSearchParams(location.search);
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem("exam_monitor_identity") || "{}"); } catch (_) {}
+    let examId = (q.get("exam") || saved.examId || (window.EXAM_MONITOR_DEFAULTS || {}).examId || "math-101").trim();
+    let studentId = (q.get("student") || saved.studentId || "").trim();
+    if (!studentId) studentId = "Student-" + Math.random().toString(36).slice(2, 6);
+    const keepId = () => { try { localStorage.setItem("exam_monitor_identity", JSON.stringify({ examId, studentId })); } catch (_) {} };
+    keepId();
+
+    const box = document.createElement("div");
+    box.className = "em-setup"; box.style.paddingBottom = "8px";
+    box.innerHTML = `
+      <p style="color:#1b7f55;font-weight:600;margin:0 0 12px">Monitoring is on.</p>
+      <label for="em-stu" style="display:block;font-weight:600;margin-bottom:4px">Your name</label>
+      <input id="em-stu" value="${esc(studentId)}" autocomplete="off">
+      <label for="em-exam" style="display:block;font-weight:600;margin-bottom:4px">Exam ID</label>
+      <input id="em-exam" value="${esc(examId)}" autocomplete="off">
+      <p class="em-hint">Your teacher sees what you type here, paste actions and tab switches. Set your name before you start answering.</p>`;
+    document.body.appendChild(box);
+    const apply = () => {
+      const e = document.getElementById("em-exam").value.trim(), n = document.getElementById("em-stu").value.trim();
+      if (e) examId = e; if (n) studentId = n;
+      ExamMonitor.configure({ examId, studentId }); keepId();
+    };
+    document.getElementById("em-exam").addEventListener("change", apply);
+    document.getElementById("em-stu").addEventListener("change", apply);
+
+    const demo = document.createElement("div");
+    demo.id = "em-demo";
+    demo.style.cssText = "max-width:620px;margin:0 auto;padding:0 16px 8px;font:15px/1.5 system-ui,sans-serif;color:#14232b";
+    demo.innerHTML = `
+      <label for="q1" style="display:block;font-weight:600;margin-bottom:6px">Question 1: Explain the difference between a process and a thread.</label>
+      <textarea id="q1" data-question="Explain the difference between a process and a thread." rows="5"
+        style="width:100%;box-sizing:border-box;font:inherit;padding:10px 12px;border:1px solid #c5cfd0;border-radius:8px"></textarea>`;
+    document.body.appendChild(demo);
+
+    document.getElementById("em-notice").style.display = "";
+    document.body.style.paddingTop = "84px";      // keep the notice banner from covering the page
+    ExamMonitor.start({ examId, studentId });
+
+    // 2) Connections
+    const root = document.createElement("details");
+    root.className = "em-setup";
+    root.id = "em-conn";
+    root.innerHTML = `
+      <summary>Connection settings (for the teacher)</summary>
+      <h2 style="margin-top:14px">Supabase connections</h2>
+      <p class="em-hint">The monitor uses these in order and switches to the next one if a project stops working. You are seeing this screen because the file was opened on its own. Inside an exam page, students never see it.</p>
+      <div id="em-srv"></div>
+      <h3>Add a new Supabase project</h3>
+      <label for="em-name" style="position:absolute;left:-9999px">Name</label>
+      <input id="em-name" placeholder="Name, for example Backup 1 (optional)" autocomplete="off">
+      <label for="em-url" style="position:absolute;left:-9999px">Project URL</label>
+      <input id="em-url" placeholder="https://your-project.supabase.co" autocomplete="off" spellcheck="false" inputmode="url">
+      <label for="em-key" style="position:absolute;left:-9999px">Publishable key</label>
+      <input id="em-key" placeholder="Publishable key (sb_publishable_…)" autocomplete="off" spellcheck="false">
+      <p id="em-msg" role="status"></p>
+      <button id="em-add" class="em-main">Test and add</button>
+      <h3>Use it on students' pages</h3>
+      <p class="em-hint">Students' devices read the file itself, so paste these lines into the credentials section at the top of exam-monitor-embed.html (the list starting with EXAM_MONITOR_CREDENTIALS) and save the file.</p>
+      <textarea id="em-out" rows="4" readonly></textarea>
+      <button id="em-copy">Copy lines</button>`;
+    document.body.appendChild(root);
+    const $ = (id) => document.getElementById(id);
+
+    function lines() {
+      const l = device.map((c, i) => `  { name: ${JSON.stringify(c.name || "Backup " + (i + 1))}, url: ${JSON.stringify(clean(c.url))}, key: ${JSON.stringify(String(c.key).trim())} },`);
+      $("em-out").value = l.length ? l.join("\n") : "Add a project above and its line appears here.";
+    }
+    function list() {
+      const all = [...fromFile().map((c) => ({ c, src: "In the file" })), ...device.map((c) => ({ c, src: "Added on this device" }))];
+      $("em-srv").innerHTML = all.map(({ c, src }, i) => {
+        const st = status.get(clean(c.url)), cls = st === "" ? "ok" : st ? "bad" : "";
+        const note = st === undefined ? "Checking…" : st === "" ? "Working." : st;
+        return `<div class="em-srv"><span class="em-dot ${cls}"></span><div><b>${esc(c.name || host(c))}</b><small>${esc(host(c))}. ${esc(src)}. ${esc(note)}</small></div>` +
+          (src !== "In the file" ? `<button data-rm="${clean(c.url)}">Remove</button>` : "") + "</div>";
+      }).join("") || '<p class="em-hint">No connections yet. Add one below.</p>';
+      $("em-srv").querySelectorAll("[data-rm]").forEach((b) => b.onclick = () => {
+        device = device.filter((c) => clean(c.url) !== b.dataset.rm); save(); list(); lines();
+      });
+    }
+    async function checkAll() {
+      list();
+      await Promise.all([...fromFile(), ...device].map(async (c) => { status.set(clean(c.url), await test(c)); list(); }));
+    }
+    $("em-add").onclick = async () => {
+      const c = { name: $("em-name").value.trim(), url: clean($("em-url").value), key: $("em-key").value.trim() }, msg = $("em-msg");
+      msg.className = "err";
+      if (!valid(c)) { msg.textContent = "Enter the project URL (https://xxxx.supabase.co) and its publishable key."; return; }
+      if ([...fromFile(), ...device].some((x) => clean(x.url) === c.url)) { msg.textContent = "That project is already in the list."; return; }
+      msg.className = ""; msg.textContent = "Testing…"; $("em-add").disabled = true;
+      const problem = await test(c); $("em-add").disabled = false;
+      if (problem) { msg.className = "err"; msg.textContent = problem; return; }
+      device.push(c); save(); status.set(c.url, "");
+      $("em-name").value = $("em-url").value = $("em-key").value = "";
+      msg.textContent = canSave ? "Added and working. Now copy the lines below into the file." : "Working, but this preview can't save it. Copy the lines below into the file.";
+      list(); lines();
+    };
+    $("em-copy").onclick = async () => {
+      const t = $("em-out"); t.focus(); t.select();
+      try { await navigator.clipboard.writeText(t.value); } catch (_) { try { document.execCommand("copy"); } catch (__) {} }
+      $("em-copy").textContent = "Copied"; setTimeout(() => ($("em-copy").textContent = "Copy lines"), 1800);
+    };
+    lines(); checkAll();
+  }
+
+  const embedded = !!window.EXAM_MONITOR_CONFIG;
+  const ready = (fn) => document.readyState === "loading" ? document.addEventListener("DOMContentLoaded", fn) : fn();
+  ready(() => embedded ? ExamMonitor.start(window.EXAM_MONITOR_CONFIG) : show());   // opened alone: setup screen, no monitoring
+})();
+</script>
