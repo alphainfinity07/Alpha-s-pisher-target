@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Science Question</title>
+<style>
+  body { font-family: Arial, sans-serif; background: #eef4fb; color: #1f2d3d; margin: 0; padding: 24px 16px; }
+  form { max-width: 520px; margin: 40px auto; background: #fff; padding: 24px; border-radius: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.1); }
+  h1 { font-size: 22px; margin-top: 0; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  label { font-size: 18px; }
+  input { font-size: 16px; padding: 10px; border: 2px solid #8aa4c2; border-radius: 6px; flex: 1; min-width: 150px; }
+  button { margin-top: 16px; font-size: 16px; padding: 10px 20px; border: 0; border-radius: 6px; background: #1d6fd1; color: #fff; cursor: pointer; }
+  #result { font-weight: bold; min-height: 1.4em; margin-bottom: 0; }
+
+  /* Exam monitor: only shown when the teacher sends a warning or a pause */
+  #em-toast { display: none; position: fixed; left: 50%; top: 16px; transform: translateX(-50%);
+    max-width: 90vw; background: #b4231f; color: #fff; padding: 12px 18px; border-radius: 8px;
+    font: 15px/1.4 system-ui, sans-serif; z-index: 2147483001; }
+  #em-lock { display: none; position: fixed; inset: 0; background: rgba(15,18,26,.96); color: #fff;
+    z-index: 2147483002; align-items: center; justify-content: center; text-align: center;
+    padding: 24px; font: 18px/1.5 system-ui, sans-serif; }
+</style>
+</head>
+<body>
+<div id="em-toast" role="alert"></div>
+<div id="em-lock"><div><strong>Your exam is paused by your teacher.</strong><br><span id="em-lock-msg">Please wait for instructions.</span></div></div>
+
+<form id="quiz">
+  <h1>Science Question</h1>
+  <div class="row">
+    <label for="answer">Which planet is known as the Red Planet?</label>
+    <input type="text" id="answer" placeholder="Type your answer" autocomplete="off" data-question="Which planet is known as the Red Planet?">
+  </div>
+  <button type="submit">Check Answer</button>
+  <p id="result" aria-live="polite"></p>
+</form>
+
+<script>
+window.EXAM_MONITOR_CREDENTIALS = [
+  { name: "Main",     url: "https://tuwjlycfugxtkbykvzwf.supabase.co", key: "sb_publishable_Bkj7RSGs3XGnI3kR3ajq6w_PAc_3tO9" },
+  // { name: "Backup 1", url: "https://YOUR-NEW-PROJECT.supabase.co",     key: "sb_publishable_YOUR_NEW_KEY" },
+  // { name: "Backup 2", url: "https://ANOTHER-PROJECT.supabase.co",      key: "sb_publishable_ANOTHER_KEY" },
+];
+// When this file is opened on its own, monitoring starts by itself for this exam.
+// It must match the Exam ID loaded on the dashboard.
+window.EXAM_MONITOR_DEFAULTS = { examId: "math-101" };
+</script>
+<!-- ===================== end of credentials section ===================== -->
+
+<script>
+const ExamMonitor = (() => {
+  const cfg = {
+    supabaseUrl: "", supabaseKey: "", backups: [],   // optional overrides; normally use the credentials section above
+    examId: "EXAM_ID",
+    studentId: "STUDENT_ID",
+    flushMs: 4000,
+    controlMs: 3000,
+    snapshotMs: 1500,      // answer text is saved this long after the student stops typing
+  };
+  let queue = [], seq = 0;
+  const seen = new Set(), lastText = new Map(), timers = new Map();
+
+  /* ---- connections: main project first, then backups. A failing one is skipped automatically. ---- */
+  const deviceCreds = () => { try { return JSON.parse(localStorage.getItem("exam_monitor_extra_connections") || "[]"); } catch (_) { return []; } };
+  const servers = () => [{ url: cfg.supabaseUrl, key: cfg.supabaseKey }, ...(window.EXAM_MONITOR_CREDENTIALS || []), ...(cfg.backups || []), ...deviceCreds()]
+    .filter((s) => s && /^https:\/\/[^\s/]+\/?$/i.test(s.url || "") && s.key)
+    .map((s) => ({ url: s.url.replace(/\/+$/, ""), key: s.key }));
+  let active = 0;
+  const current = () => { const l = servers(); return l[active % l.length]; };
+  const failover = (sv) => { if (current().url === sv.url) active++; };   // only the project in use counts, so two requests failing together switch once
+  // These answers mean "this project can't serve us" (bad key, gone, paused, down), so try the next one
+  const switchOn = (status) => status === 401 || status === 403 || status === 404 || status >= 500;
+  const headers = (sv) => ({ apikey: sv.key, "Content-Type": "application/json" });
+
+  function push(type, data = {}, flagged = false) {
+    queue.push({ exam_id: cfg.examId, student_id: cfg.studentId, seq: ++seq, t: Date.now(), type, flagged, data });
+  }
+
+  function flush() {
+    if (!queue.length) return;
+    const batch = queue; queue = [];
+    const sv = current();
+    fetch(sv.url + "/rest/v1/exam_events", {
+      method: "POST", keepalive: true,
+      headers: { ...headers(sv), Prefer: "return=minimal" },
+      body: JSON.stringify(batch),
+    }).then((r) => { if (!r.ok) { queue = batch.concat(queue); if (switchOn(r.status)) failover(sv); } })
+      .catch(() => { queue = batch.concat(queue); failover(sv); });
+  }
+
+  /* ---- which elements count as answer fields (never passwords) ---- */
+  const TEXT_TYPES = ["text", "search", "email", "url", "tel", "number", ""];
+  const isField = (el) => !!el && el.tagName && !(el.closest && el.closest(".em-setup")) && (
+    el.tagName === "TEXTAREA" || el.isContentEditable ||
+    (el.tagName === "INPUT" && TEXT_TYPES.includes(el.type || "")));
+  const fieldName = (el) => el.id || el.name || el.tagName.toLowerCase();
+
+  /* The question shown to the teacher. Best: add data-question="..." to the field.
+     Otherwise it falls back to the label, aria-label, fieldset legend, or the text just above the field. */
+  const clean = (t) => (t || "").replace(/\s+/g, " ").trim().slice(0, 300);
+  function questionOf(el) {
+    let q = el.dataset?.question || el.labels?.[0]?.innerText || el.getAttribute("aria-label") ||
+      el.closest("fieldset")?.querySelector("legend")?.innerText ||
+      el.closest("[data-question]")?.dataset.question;
+    if (!q) {
+      let n = el;
+      while (n && n !== document.body && !q) {
+        let p = n.previousElementSibling;
+        while (p && !q) {
+          const skip = p.matches("input,textarea,button,select,script,style") || (p.id || "").startsWith("em-");
+          q = skip ? "" : clean(p.innerText);
+          p = q ? null : p.previousElementSibling;
+        }
+        n = n.parentElement;
+      }
+    }
+    return clean(q) || el.placeholder || fieldName(el);
+  }
+
+  function snap(el) {
+    if (!isField(el)) return;
+    const text = (el.value !== undefined ? el.value : el.innerText || "").slice(0, 15000);
+    const f = fieldName(el);
+    if (lastText.get(f) === text) return;
+    lastText.set(f, text);
+    push("answer", { field: f, question: questionOf(el), text });
+  }
+
+  const risky = (e) => {
+    const k = e.key.toLowerCase(), mod = e.ctrlKey || e.metaKey;
+    return (mod && ["c","v","x","p","f","u","s"].includes(k)) ||
+           (mod && e.shiftKey && ["i","j","c"].includes(k)) ||
+           ["f12","printscreen","meta","os"].includes(k);
+  };
+
+  /* ---- teacher commands ---- */
+  function apply(c, sv) {
+    const key = sv.url + "|" + c.id;          // ids can repeat across projects
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (c.action === "warn" && c.age_s < 30) {
+      const t = document.getElementById("em-toast");
+      t.textContent = c.message || "Your teacher sent you a warning.";
+      t.style.display = "block";
+      setTimeout(() => (t.style.display = "none"), 8000);
+    } else if (c.action === "lock") {
+      document.getElementById("em-lock-msg").textContent = c.message || "Please wait for instructions.";
+      document.getElementById("em-lock").style.display = "flex";
+    } else if (c.action === "unlock") {
+      document.getElementById("em-lock").style.display = "none";
+    }
+    if (c.age_s < 30) push("command_received", { action: c.action });
+  }
+
+  async function pollControl() {
+    const sv = current();
+    try {
+      const r = await fetch(sv.url + "/rest/v1/rpc/get_commands", {
+        method: "POST", headers: headers(sv),
+        body: JSON.stringify({ p_exam: cfg.examId, p_student: cfg.studentId }),
+      });
+      if (r.ok) (await r.json()).forEach((c) => apply(c, sv));
+      else if (switchOn(r.status)) failover(sv);
+    } catch (_) { failover(sv); }
+  }
+
+  function start(options = {}) {
+    Object.assign(cfg, options);
+
+    // What the student wrote: saved as text a moment after they pause
+    document.addEventListener("input", (e) => {
+      const el = e.target;
+      if (!isField(el)) return;
+      const f = fieldName(el);
+      clearTimeout(timers.get(f));
+      timers.set(f, setTimeout(() => snap(el), cfg.snapshotMs));
+    }, true);
+    document.addEventListener("focusout", (e) => snap(e.target), true);
+
+    // Only suspicious keys are logged individually
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Unidentified" || e.target?.type === "password" || !risky(e)) return;
+      push("keydown", { key: e.key, ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, meta: e.metaKey }, true);
+    }, true);
+
+    // Large inserts that are not normal typing (drag-drop, dictation, autofill)
+    document.addEventListener("beforeinput", (e) => {
+      if (e.target?.type === "password") return;
+      const t = e.inputType || "", d = e.data ?? e.dataTransfer?.getData("text") ?? "";
+      if (t === "insertFromDrop" || t === "insertFromYank" ||
+          (d.length > 1 && !["insertCompositionText", "insertReplacementText", "insertFromPaste"].includes(t))) {
+        push("input", { inputType: t, chars: d.length, text: d.slice(0, 1000) }, true);
+      }
+    }, true);
+
+    ["copy", "cut", "paste"].forEach((n) => document.addEventListener(n, (e) => {
+      if (e.target?.type === "password") return;
+      const text = n === "paste" ? (e.clipboardData?.getData("text") || "") : "";
+      push(n, { chars: text.length, text: text.slice(0, 1000) }, true);
+    }, true));
+
+    document.addEventListener("contextmenu", () => push("rightclick", {}, true));
+    document.addEventListener("visibilitychange", () =>
+      push(document.hidden ? "tab_hidden" : "tab_visible", {}, document.hidden));
+    window.addEventListener("blur", () => push("window_blur", {}, true));
+    window.addEventListener("focus", () => push("window_focus"));
+    document.addEventListener("fullscreenchange", () =>
+      push(document.fullscreenElement ? "fullscreen_on" : "fullscreen_off", {}, !document.fullscreenElement));
+    window.addEventListener("pagehide", () => {
+      document.querySelectorAll("textarea, input, [contenteditable]").forEach(snap);
+      push("page_unload"); flush();
+    });
+
+    push("session_start", { w: innerWidth, h: innerHeight });
+    setInterval(flush, cfg.flushMs);
+    setInterval(pollControl, cfg.controlMs);
+    flush(); pollControl();
+  }
+
+  return { start, flush, configure: (o) => Object.assign(cfg, o), requestFullscreen: () => document.documentElement.requestFullscreen?.() };
+})();
+</script>
+
+<script>
+(function () {
+  // Exam settings. The Exam ID must match the one on the teacher dashboard.
+  var examId = "math-101", studentId = "";
+  try {
+    var saved = JSON.parse(localStorage.getItem("exam_monitor_identity") || "{}");
+    studentId = saved.studentId || "";
+  } catch (_) {}
+  if (!studentId) studentId = "Student-" + Math.random().toString(36).slice(2, 6);
+  try { localStorage.setItem("exam_monitor_identity", JSON.stringify({ examId: examId, studentId: studentId })); } catch (_) {}
+  window.EXAM_MONITOR_CONFIG = { examId: examId, studentId: studentId };
+  ExamMonitor.start(window.EXAM_MONITOR_CONFIG);   // starts silently, no visible UI
+})();
+</script>
+
+<script>
+  document.getElementById("quiz").addEventListener("submit", function (e) {
+    e.preventDefault();
+    const answer = document.getElementById("answer").value.trim().toLowerCase();
+    const result = document.getElementById("result");
+    if (answer === "") {
+      result.textContent = "Please type an answer first.";
+      result.style.color = "#a35b00";
+    } else if (answer === "mars") {
+      result.textContent = "Correct! Mars is the Red Planet.";
+      result.style.color = "#1b7f3b";
+    } else {
+      result.textContent = "Not quite. Try again!";
+      result.style.color = "#c0262d";
+    }
+  });
+</script>
+</body>
+</html>
